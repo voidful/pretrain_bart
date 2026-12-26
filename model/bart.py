@@ -1,87 +1,64 @@
-"""PyTorch Lighting bart model. """
-
-import torch
-import torch.utils.checkpoint
-from transformers import BartForConditionalGeneration, AutoTokenizer
-from transformers.utils import logging
-import pytorch_lightning as pl
-import torch.utils.data as data
+"""PyTorch Lightning BART denoising model."""
 from functools import partial
-from tqdm.auto import tqdm
 
-logger = logging.get_logger(__name__)
+import pytorch_lightning as pl
+import torch
+from torch.utils.data import DataLoader
+from transformers import AutoTokenizer, BartForConditionalGeneration
 
 
-def dataset_collate(batch, tokenizer):
-    input_sent = [i['input_sent'] for i in batch]
-    target_sent = [i['target_sent'] for i in batch]
-    inputs = tokenizer(input_sent, return_tensors="pt", padding='max_length', truncation=True)
-    labels = tokenizer(target_sent, return_tensors="pt", truncation=True,
-                       padding='max_length', add_special_tokens=False)['input_ids']
-    inputs['labels'] = labels
+def dataset_collate(batch, tokenizer, max_length=512):
+    kwargs = dict(return_tensors="pt", padding=True, truncation=True, max_length=max_length,
+                  return_token_type_ids=False)
+    inputs = tokenizer([row["input_sent"] for row in batch], **kwargs)
+    targets = tokenizer(text_target=[row["target_sent"] for row in batch], **kwargs)
+    inputs["labels"] = targets["input_ids"].masked_fill(targets["attention_mask"].eq(0), -100)
     return inputs
 
 
 class DataModule(pl.LightningDataModule):
-    def __init__(self, tokenizer_config, train_datalist, val_datalist, batch_size):
+    def __init__(self, tokenizer_config, train_datalist, val_datalist, batch_size, max_length=512):
         super().__init__()
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_config)
         self.train_datalist = train_datalist
         self.val_datalist = val_datalist
         self.batch_size = batch_size
+        self.max_length = max_length
+
+    def _loader(self, rows, shuffle):
+        return DataLoader(rows, batch_size=self.batch_size, shuffle=shuffle,
+                          collate_fn=partial(dataset_collate, tokenizer=self.tokenizer,
+                                             max_length=self.max_length))
 
     def train_dataloader(self):
-        loader = data.DataLoader(Dataset(self.train_datalist, self.tokenizer), batch_size=self.batch_size, shuffle=True,
-                                 collate_fn=partial(dataset_collate, tokenizer=self.tokenizer))
-        return loader
+        return self._loader(self.train_datalist, True)
 
     def val_dataloader(self):
-        loader = data.DataLoader(Dataset(self.val_datalist, self.tokenizer), batch_size=self.batch_size,
-                                 shuffle=False,
-                                 collate_fn=partial(dataset_collate, tokenizer=self.tokenizer))
-        return loader
+        return self._loader(self.val_datalist, False)
 
 
-class Dataset(data.Dataset):
-    def __init__(self, pool, tokenizer):
-        self.input_pool = [i for i in tqdm(pool) if len(tokenizer.encode(i['input_sent'])) < 1024]
-
-    def __getitem__(self, index):
-        return self.input_pool[index]
-
-    def __len__(self):
-        return len(self.input_pool)
-
-
-# Denoising Pre-Training
 class BARTDPTModel(pl.LightningModule):
-
-    def __init__(self, model_config=None, tokenizer_config=None, lr=3e-4, batch_size=10):
+    def __init__(self, model_config, tokenizer_config=None, lr=3e-4, batch_size=10):
         super().__init__()
-        if model_config is not None:
-            # https://huggingface.co/transformers/model_doc/bart.html#transformers.BartForConditionalGeneration
-            self.bart = BartForConditionalGeneration.from_pretrained(model_config)
-            self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_config)
-            self.bart.resize_token_embeddings(self.tokenizer.vocab_size)
-            self.config = model_config
-            self.lr = lr
-            self.batch_size = batch_size
+        self.bart = BartForConditionalGeneration.from_pretrained(model_config)
+        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_config or model_config)
+        if len(self.tokenizer) != self.bart.config.vocab_size:
+            self.bart.resize_token_embeddings(len(self.tokenizer))
+        self.config = model_config
+        self.lr = lr
+        self.batch_size = batch_size
 
     def forward(self, input_text):
-        outputs = self.bart(
-            **self.tokenizer(input_text, return_tensors='pt')
-        )
-        return outputs
+        inputs = self.tokenizer(input_text, return_tensors="pt", padding=True, return_token_type_ids=False)
+        return self.bart(**inputs.to(self.device))
 
     def training_step(self, batch, batch_idx):
-        loss = self.bart(
-            **batch
-        )[0]
-        return loss
+        return self.bart(**batch).loss
 
     def validation_step(self, batch, batch_idx):
-        loss = self.training_step(batch, batch_idx)
-        self.log('dev_loss', loss, prog_bar=True, on_step=False, sync_dist=True)
+        loss = self.bart(**batch).loss
+        self.log("dev_loss", loss, prog_bar=True, on_epoch=True, sync_dist=True,
+                 batch_size=batch["input_ids"].size(0))
 
     def configure_optimizers(self):
-        return torch.optim.AdamW(self.parameters(), lr=(self.lr or self.learning_rate))
+        return torch.optim.AdamW(self.parameters(), lr=self.lr)

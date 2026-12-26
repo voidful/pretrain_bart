@@ -1,0 +1,5 @@
+# Full training environment tested with Python 3.12. Preview and CSV need no packages.
+datasets==4.5.0
+torch==2.10.0
+transformers==5.3.0
+pytorch-lightning==2.6.6
