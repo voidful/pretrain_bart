@@ -3,6 +3,8 @@
 Prepare pairs of corrupted text and the original text, then continue training
 a BART checkpoint on those pairs. Start in the repository root.
 
+[Dependencies](requirements.txt) · [Tests](test) · [Training script](train.py)
+
 ## Try two lines offline
 
 Python 3.11+ is enough for the preview and CSV export. These two commands use
